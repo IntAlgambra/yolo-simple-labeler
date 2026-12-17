@@ -1,0 +1,328 @@
+//! External ffmpeg/ffprobe process wrappers.
+
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use image::DynamicImage;
+use serde::Deserialize;
+
+#[derive(Clone, Debug)]
+pub struct Ffmpeg {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+}
+
+fn command(bin: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c.stdin(Stdio::null());
+    c
+}
+
+/// Run to completion; non-zero exit becomes an error carrying stderr.
+fn run(mut c: Command) -> Result<Vec<u8>> {
+    let out = c.output().context("Failed to start ffmpeg")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
+fn works(bin: &Path) -> bool {
+    let mut c = command(bin);
+    c.arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    c.status().is_ok_and(|s| s.success())
+}
+
+fn find(name: &str) -> Option<PathBuf> {
+    let local = std::env::current_exe().ok().and_then(|e| {
+        e.parent()
+            .map(|d| d.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+    });
+    local
+        .into_iter()
+        .chain([PathBuf::from(name)])
+        .find(|p| works(p))
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    #[serde(default)]
+    packets: Vec<Packet>,
+    #[serde(default)]
+    streams: Vec<Stream>,
+    format: Option<Format>,
+}
+
+#[derive(Deserialize)]
+struct Packet {
+    pts: Option<i64>,
+    #[serde(default)]
+    flags: String,
+}
+
+#[derive(Deserialize)]
+struct Stream {
+    time_base: String,
+}
+
+#[derive(Deserialize)]
+struct Format {
+    start_time: Option<String>,
+}
+
+/// Presentation-order frame times in seconds relative to the file start.
+fn frame_times_from_probe(json: &[u8]) -> Result<Vec<f64>> {
+    let probe: Probe = serde_json::from_slice(json).context("Parsing ffprobe output")?;
+    let tb = &probe
+        .streams
+        .first()
+        .ok_or_else(|| anyhow!("No video stream found"))?
+        .time_base;
+    let (num, den) = tb
+        .split_once('/')
+        .and_then(|(n, d)| Some((n.parse::<f64>().ok()?, d.parse::<f64>().ok()?)))
+        .ok_or_else(|| anyhow!("Bad time base {tb}"))?;
+    let start = probe
+        .format
+        .and_then(|f| f.start_time)
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let mut times: Vec<f64> = probe
+        .packets
+        .iter()
+        .filter(|p| !p.flags.contains('D'))
+        .filter_map(|p| p.pts)
+        .map(|pts| pts as f64 * num / den - start)
+        .collect();
+    if times.is_empty() {
+        bail!("No video frames found");
+    }
+    times.sort_by(f64::total_cmp);
+    Ok(times)
+}
+
+impl Ffmpeg {
+    /// Find ffmpeg and ffprobe next to the executable or on PATH.
+    pub fn locate() -> Option<Ffmpeg> {
+        Some(Ffmpeg {
+            ffmpeg: find("ffmpeg")?,
+            ffprobe: find("ffprobe")?,
+        })
+    }
+
+    pub fn probe_frames(&self, path: &Path) -> Result<Vec<f64>> {
+        let mut c = command(&self.ffprobe);
+        c.args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts,flags:stream=time_base:format=start_time",
+            "-of",
+            "json",
+        ])
+        .arg(path);
+        frame_times_from_probe(&run(c)?)
+    }
+
+    pub fn first_frame(&self, path: &Path) -> Result<DynamicImage> {
+        let mut c = command(&self.ffmpeg);
+        c.args(["-v", "error", "-nostdin", "-i"]).arg(path).args([
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "png",
+            "-",
+        ]);
+        let png = run(c)?;
+        Ok(image::load_from_memory(&png)?)
+    }
+}
+
+/// Raw RGBA frames decoded sequentially starting at a given frame index.
+pub struct FrameStream {
+    child: Child,
+    out: BufReader<ChildStdout>,
+    pub next_frame: usize,
+    frame_len: usize,
+}
+
+impl FrameStream {
+    pub fn start(
+        ff: &Ffmpeg,
+        path: &Path,
+        times: &[f64],
+        from: usize,
+        w: u32,
+        h: u32,
+    ) -> Result<Self> {
+        let mut c = command(&ff.ffmpeg);
+        c.args(["-v", "error", "-nostdin"]);
+        if from > 0 {
+            // Midpoint between neighbours: accurate seek trims exactly to frame `from`.
+            let t = (times[from - 1] + times[from]) / 2.0;
+            c.arg("-ss").arg(format!("{t:.6}"));
+        }
+        c.arg("-i").arg(path).args([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ]);
+        c.stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = c.spawn().context("Failed to start ffmpeg")?;
+        let out = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+        Ok(FrameStream {
+            child,
+            out,
+            next_frame: from,
+            frame_len: w as usize * h as usize * 4,
+        })
+    }
+
+    /// Read the next frame into `buf`; `false` at end of stream.
+    pub fn read_next(&mut self, buf: &mut Vec<u8>) -> Result<bool> {
+        buf.resize(self.frame_len, 0);
+        self.read_into(buf)
+    }
+
+    /// Read the next frame into `out` (exactly one frame long); `false` at end of stream.
+    pub fn read_into(&mut self, out: &mut [u8]) -> Result<bool> {
+        assert_eq!(out.len(), self.frame_len, "frame buffer size");
+        let mut filled = 0;
+        while filled < self.frame_len {
+            match self.out.read(&mut out[filled..]) {
+                Ok(0) if filled == 0 => return Ok(false),
+                Ok(0) => bail!("Video stream ended mid-frame"),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.next_frame += 1;
+        Ok(true)
+    }
+}
+
+impl Drop for FrameStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// 30-frame 64x48 H.264 clip with B-frames; frame n has brightness 16+7n.
+    pub fn ramp_fixture(ff: &Ffmpeg, dir: &Path) -> PathBuf {
+        let out = dir.join("ramp.mp4");
+        let mut c = command(&ff.ffmpeg);
+        c.args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x48:r=10:d=3,geq=lum='16+N*7':cb=128:cr=128",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "high",
+            "-bf",
+            "3",
+            "-g",
+            "10",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&out);
+        run(c).unwrap();
+        out
+    }
+
+    fn mean_r(rgba: &[u8]) -> f64 {
+        let px = rgba.as_chunks::<4>().0;
+        px.iter().map(|p| p[0] as f64).sum::<f64>() / px.len() as f64
+    }
+
+    fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (*x as f64 - *y as f64).abs())
+            .sum::<f64>()
+            / a.len() as f64
+    }
+
+    #[test]
+    fn probe_parses_and_drops_discarded() {
+        let json = br#"{"packets":[{"pts":2048,"flags":"___"},{"pts":0,"flags":"K__"},
+            {"pts":1024,"flags":"_D_"},{"flags":"___"}],
+            "streams":[{"time_base":"1/1024"}],"format":{"start_time":"0.500000"}}"#;
+        assert_eq!(frame_times_from_probe(json).unwrap(), vec![-0.5, 1.5]);
+        let empty = br#"{"packets":[],"streams":[{"time_base":"1/10"}]}"#;
+        assert_eq!(
+            frame_times_from_probe(empty).unwrap_err().to_string(),
+            "No video frames found"
+        );
+    }
+
+    #[test]
+    fn seek_lands_on_exact_frame() {
+        let Some(ff) = Ffmpeg::locate() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = ramp_fixture(&ff, dir.path());
+        let times = ff.probe_frames(&path).unwrap();
+        assert_eq!(times.len(), 30);
+        assert!(times.windows(2).all(|w| w[0] < w[1]));
+        let first = ff.first_frame(&path).unwrap();
+        assert_eq!((first.width(), first.height()), (64, 48));
+
+        let mut seq = Vec::new();
+        let mut s = FrameStream::start(&ff, &path, &times, 0, 64, 48).unwrap();
+        let mut buf = Vec::new();
+        while s.read_next(&mut buf).unwrap() {
+            seq.push(buf.clone());
+        }
+        assert_eq!(seq.len(), 30);
+        assert!(seq.windows(2).all(|w| mean_r(&w[0]) < mean_r(&w[1])));
+
+        for p in [0, 1, 9, 10, 11, 15, 29] {
+            let mut s = FrameStream::start(&ff, &path, &times, p, 64, 48).unwrap();
+            assert!(s.read_next(&mut buf).unwrap());
+            assert_eq!(s.next_frame, p + 1);
+            let d = mean_abs_diff(&buf, &seq[p]);
+            assert!(d < 1.0, "frame {p}: mean abs diff {d}");
+        }
+    }
+}
