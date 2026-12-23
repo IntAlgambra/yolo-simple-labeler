@@ -269,15 +269,7 @@ pub fn show(
         (Some(c), None) => {
             painter.image(pic.color.id(), img, full_uv, Color32::WHITE);
             let screen = Rect::from_min_max(to_screen(c.min), to_screen(c.max));
-            let shade = Color32::from_black_alpha(170);
-            for r in [
-                Rect::from_x_y_ranges(img.x_range(), img.top()..=screen.top()),
-                Rect::from_x_y_ranges(img.x_range(), screen.bottom()..=img.bottom()),
-                Rect::from_x_y_ranges(img.left()..=screen.left(), screen.y_range()),
-                Rect::from_x_y_ranges(screen.right()..=img.right(), screen.y_range()),
-            ] {
-                painter.rect_filled(r, 0.0, shade);
-            }
+            shade_outside(&painter, img, screen);
         }
         (None, _) => {
             painter.image(pic.color.id(), img, full_uv, Color32::WHITE);
@@ -374,6 +366,19 @@ pub fn show(
     }
 }
 
+/// Darken the part of the image drawn at `img` that is outside `crop` (screen rectangles).
+pub fn shade_outside(painter: &egui::Painter, img: Rect, crop: Rect) {
+    let shade = Color32::from_black_alpha(170);
+    for r in [
+        Rect::from_x_y_ranges(img.x_range(), img.top()..=crop.top()),
+        Rect::from_x_y_ranges(img.x_range(), crop.bottom()..=img.bottom()),
+        Rect::from_x_y_ranges(img.left()..=crop.left(), crop.y_range()),
+        Rect::from_x_y_ranges(crop.right()..=img.right(), crop.y_range()),
+    ] {
+        painter.rect_filled(r, 0.0, shade);
+    }
+}
+
 /// Red toolbar warning about boxes sticking out of the crop of the current image.
 pub fn outside_warning(ui: &mut egui::Ui, boxes: &[BBox], crop: Option<Rect>, size: [u32; 2]) {
     let n = crop.map_or(0, |c| {
@@ -461,6 +466,6 @@ pub fn label_panel(
          Del: delete box   Esc: deselect\n\
          Wheel: zoom   MMB drag: pan   Home: fit\n\
          Ctrl+R: crop tool\n\
-         Enter: save",
+         Ctrl+S: save",
     );
 }

@@ -37,7 +37,7 @@ When creating project, folder with &lt;project name&gt; is created in the locati
 1. User uploads photos or folder with photos to the project
 2. If duplicates found (either in uploaded, or between uploaded and already labeled) warning displayed with file names and duplicates removed (if user trying to upload duplicate, then already labeled media stays)
 3. All photos should be displayed as previews in the interface. Labeled should have mark that media is already labeled. Interface must have options to filter labeled and not-labeled media
-4. "start labeling" button starts labeling process for every non-labeled photos. On press, labeling interface displayed with photo and numbered labels list. To add label user press first label number, then drag mouse with RMB pressed to add labeled sector on the image. If no number was pressed, then first label is used. User can move labeled area by dragging it by mouse with LMB pressed. Single click on labeled area selects it and makes editable: dragging corners or sides with LMB pressed changes size, pressing "del" deletes area and pressing "esc" deselects it. On "Enter" press photo is marked as labeled, labeling data is saved and next photo is displayed for labeling.
+4. "start labeling" button starts labeling process for every non-labeled photos. On press, labeling interface displayed with photo and numbered labels list. To add label user press first label number, then drag mouse with RMB pressed to add labeled sector on the image. If no number was pressed, then first label is used. User can move labeled area by dragging it by mouse with LMB pressed. Single click on labeled area selects it and makes editable: dragging corners or sides with LMB pressed changes size, pressing "del" deletes area and pressing "esc" deselects it. On "Ctrl+S" press photo is marked as labeled, labeling data is saved and next photo is displayed for labeling.
 5. In photos manager interface if user double clicks on already labeled photo, it should open it in labeling interface and allow to edit labeling data for this photo
 
 ### Video labeling
@@ -47,7 +47,7 @@ When creating project, folder with &lt;project name&gt; is created in the locati
 3. Unlike photos manager, there's no "start labeling" button, videos must be opened in labeled interface manually
 4. Double click on the video file opens it in the video labeling interface
 5. Video labeling interface displays current frame and video controls on the bottom. USer can play video with different speed, pause, unpause, view frame by frame
-6. on pause, user can label current frame like in the photo labeling interface. When labeled (with areas, or empty with just enter pressed) frame should considered labeled and displayed with labeling data when viewing in video interface. If one frame is labeled, whole video is considered labeled..
+6. on pause, user can label current frame like in the photo labeling interface. When labeled (with areas, or empty with just "Ctrl+S" pressed) frame should considered labeled and displayed with labeling data when viewing in video interface. If one frame is labeled, whole video is considered labeled..
 
 ### Export
 

@@ -152,6 +152,50 @@ impl Ffmpeg {
     }
 }
 
+/// Forward distance `FrameReader` covers by reading on instead of re-seeking.
+const MAX_READ_AHEAD: usize = 300;
+
+/// Single frames of one video; fastest when they are read in ascending order.
+pub struct FrameReader {
+    ff: Ffmpeg,
+    path: PathBuf,
+    times: Vec<f64>,
+    stream: Option<FrameStream>,
+    /// Last frame read, always RGBA8.
+    image: DynamicImage,
+}
+
+impl FrameReader {
+    pub fn new(ff: Ffmpeg, path: PathBuf, times: Vec<f64>, w: u32, h: u32) -> Self {
+        Self {
+            ff,
+            path,
+            times,
+            stream: None,
+            image: DynamicImage::new_rgba8(w, h),
+        }
+    }
+
+    pub fn read(&mut self, target: usize) -> Result<&DynamicImage> {
+        if target >= self.times.len() {
+            bail!("Frame {} is out of range", target + 1);
+        }
+        let (w, h) = (self.image.width(), self.image.height());
+        let mut stream = match self.stream.take() {
+            Some(s) if s.next_frame <= target && target - s.next_frame <= MAX_READ_AHEAD => s,
+            _ => FrameStream::start(&self.ff, &self.path, &self.times, target, w, h)?,
+        };
+        let pixels = self.image.as_mut_rgba8().unwrap();
+        while stream.next_frame <= target {
+            if !stream.read_into(pixels)? {
+                bail!("Frame {} could not be decoded", target + 1);
+            }
+        }
+        self.stream = Some(stream);
+        Ok(&self.image)
+    }
+}
+
 /// Raw RGBA frames decoded sequentially starting at a given frame index.
 pub struct FrameStream {
     child: Child,
@@ -199,12 +243,6 @@ impl FrameStream {
             next_frame: from,
             frame_len: w as usize * h as usize * 4,
         })
-    }
-
-    /// Read the next frame into `buf`; `false` at end of stream.
-    pub fn read_next(&mut self, buf: &mut Vec<u8>) -> Result<bool> {
-        buf.resize(self.frame_len, 0);
-        self.read_into(buf)
     }
 
     /// Read the next frame into `out` (exactly one frame long); `false` at end of stream.
@@ -310,8 +348,8 @@ pub(crate) mod tests {
 
         let mut seq = Vec::new();
         let mut s = FrameStream::start(&ff, &path, &times, 0, 64, 48).unwrap();
-        let mut buf = Vec::new();
-        while s.read_next(&mut buf).unwrap() {
+        let mut buf = vec![0; 64 * 48 * 4];
+        while s.read_into(&mut buf).unwrap() {
             seq.push(buf.clone());
         }
         assert_eq!(seq.len(), 30);
@@ -319,7 +357,7 @@ pub(crate) mod tests {
 
         for p in [0, 1, 9, 10, 11, 15, 29] {
             let mut s = FrameStream::start(&ff, &path, &times, p, 64, 48).unwrap();
-            assert!(s.read_next(&mut buf).unwrap());
+            assert!(s.read_into(&mut buf).unwrap());
             assert_eq!(s.next_frame, p + 1);
             let d = mean_abs_diff(&buf, &seq[p]);
             assert!(d < 1.0, "frame {p}: mean abs diff {d}");
