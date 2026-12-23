@@ -176,6 +176,20 @@ fn bytes_to_f64s(b: &[u8]) -> Vec<f64> {
         .collect()
 }
 
+/// Row of `frame_index, class_index, x0, y0, x1, y1`.
+fn frame_box(r: &rusqlite::Row) -> rusqlite::Result<(u32, BBox)> {
+    Ok((
+        r.get(0)?,
+        BBox {
+            class: r.get(1)?,
+            x0: r.get(2)?,
+            y0: r.get(3)?,
+            x1: r.get(4)?,
+            y1: r.get(5)?,
+        },
+    ))
+}
+
 fn remove_if_exists(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -263,6 +277,11 @@ impl Project {
     }
     pub fn thumb_path(&self, hash: &str) -> PathBuf {
         self.thumbs_dir().join(format!("{}.jpg", hash16(hash)))
+    }
+    /// Preview of a labeled video frame.
+    pub fn frame_thumb_path(&self, hash: &str, frame: u32) -> PathBuf {
+        self.thumbs_dir()
+            .join(format!("{}_f{frame:07}.jpg", hash16(hash)))
     }
     pub fn media_path(&self, item: &MediaItem) -> PathBuf {
         self.media_dir().join(&item.stored_name)
@@ -403,21 +422,29 @@ impl Project {
             "SELECT frame_index, class_index, x0, y0, x1, y1 FROM boxes
              WHERE media_id = ?1 ORDER BY id",
         )?;
-        let rows = st.query_map(params![media_id], |r| {
-            Ok((
-                r.get::<_, u32>(0)?,
-                BBox {
-                    class: r.get(1)?,
-                    x0: r.get(2)?,
-                    y0: r.get(3)?,
-                    x1: r.get(4)?,
-                    y1: r.get(5)?,
-                },
-            ))
-        })?;
-        for row in rows {
+        for row in st.query_map(params![media_id], frame_box)? {
             let (f, b) = row?;
             out.entry(f).or_default().push(b);
+        }
+        Ok(out)
+    }
+
+    /// `boxes_for` of every media item with labeled frames, by media id.
+    pub fn all_boxes(&self) -> Result<HashMap<i64, BTreeMap<u32, Vec<BBox>>>> {
+        let mut out: HashMap<i64, BTreeMap<u32, Vec<BBox>>> = HashMap::new();
+        let mut st = self
+            .conn
+            .prepare("SELECT media_id, frame_index FROM labeled_frames")?;
+        for row in st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (id, f) = row?;
+            out.entry(id).or_default().insert(f, Vec::new());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT frame_index, class_index, x0, y0, x1, y1, media_id FROM boxes ORDER BY id",
+        )?;
+        for row in st.query_map([], |r| Ok((r.get::<_, i64>(6)?, frame_box(r)?)))? {
+            let (id, (f, b)) = row?;
+            out.entry(id).or_default().entry(f).or_default().push(b);
         }
         Ok(out)
     }
@@ -497,6 +524,17 @@ impl Project {
             .execute("DELETE FROM media WHERE id = ?1", params![id])?;
         remove_if_exists(&self.media_dir().join(stored))?;
         remove_if_exists(&self.thumb_path(&hash))?;
+        // Previews can outlive the label of their frame, so they are found by name.
+        let previews = format!("{}_f", hash16(&hash));
+        for e in std::fs::read_dir(self.thumbs_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if e.file_name().to_string_lossy().starts_with(&previews) {
+                remove_if_exists(&e.path())?;
+            }
+        }
         Ok(())
     }
 
@@ -618,6 +656,10 @@ pub(crate) mod tests {
         let m = p.boxes_for(v).unwrap();
         assert_eq!(m.len(), 1);
         assert!(m[&2].is_empty());
+        insert_dummy(&p, MediaKind::Photo, 3); // unlabeled: not listed
+        let all = p.all_boxes().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!((&all[&id], &all[&v]), (&p.boxes_for(id).unwrap(), &m));
         let vids = p.list_media(MediaKind::Video).unwrap();
         assert_eq!((vids[0].labeled_frames, vids[0].frame_count), (1, 3));
         assert_eq!(p.frame_times(v).unwrap(), vec![0.0, 0.1, 0.2]);

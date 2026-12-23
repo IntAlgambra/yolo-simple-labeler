@@ -1,13 +1,12 @@
-//! Project screen: media grid with filters, import/export jobs, and labeler modes.
+//! Project screen: media grid with filters, review tab, import/export jobs, and labeler modes.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 
 use eframe::egui::{
-    self, Color32, ColorImage, FontId, Id, Modal, ProgressBar, Rect, Sense, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, pos2, text::LayoutJob, text::TextWrapping, vec2,
+    self, Color32, FontId, Id, Key, Modal, Modifiers, ProgressBar, Rect, Sense, Stroke, StrokeKind,
+    TextureHandle, vec2,
 };
 
 use crate::export::{self, ExportJob, ExportMsg};
@@ -18,12 +17,19 @@ use crate::project::{MediaItem, MediaKind, Project, Stats};
 use crate::ui::Status;
 use crate::ui::dialogs::{DialogOutcome, ExportDialog, ExportInfo, LabelsDialog};
 use crate::ui::photo_labeler::PhotoLabeler;
+use crate::ui::review::Review;
+use crate::ui::thumbs::{self, ThumbCache};
 use crate::ui::video_labeler::VideoLabeler;
 
 const CELL: egui::Vec2 = vec2(176.0, 200.0);
 const THUMB: f32 = 160.0;
-/// Thumbnails decoded per frame, to keep scrolling responsive.
-const THUMB_LOADS_PER_FRAME: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Media(MediaKind),
+    /// All labeled photos and video frames.
+    Review,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -63,13 +69,13 @@ struct Running<J, P> {
 pub struct ProjectScreen {
     project: Project,
     labels: Vec<String>,
-    tab: MediaKind,
+    tab: Tab,
     filter: Filter,
     photos: Vec<MediaItem>,
     videos: Vec<MediaItem>,
     stats: Stats,
-    /// `None` = thumbnail file missing or unreadable (gray placeholder).
-    thumbs: HashMap<i64, Option<TextureHandle>>,
+    thumbs: ThumbCache,
+    review: Review,
     mode: Mode,
     import: Option<Running<ImportJob, (usize, usize, String)>>,
     export: Option<Running<ExportJob, (usize, usize)>>,
@@ -111,26 +117,18 @@ fn stats_text(s: &Stats) -> String {
     )
 }
 
-fn load_thumb(ctx: &egui::Context, project: &Project, item: &MediaItem) -> Option<TextureHandle> {
-    let img = image::open(project.thumb_path(&item.hash)).ok()?.to_rgba8();
-    let color = ColorImage::from_rgba_unmultiplied(
-        [img.width() as usize, img.height() as usize],
-        img.as_raw(),
-    );
-    Some(ctx.load_texture(format!("thumb-{}", item.id), color, TextureOptions::LINEAR))
-}
-
 impl ProjectScreen {
     pub fn new(project: Project, status: &mut Status) -> Self {
         let mut s = Self {
             project,
             labels: Vec::new(),
-            tab: MediaKind::Photo,
+            tab: Tab::Media(MediaKind::Photo),
             filter: Filter::All,
             photos: Vec::new(),
             videos: Vec::new(),
             stats: Stats::default(),
-            thumbs: HashMap::new(),
+            thumbs: ThumbCache::default(),
+            review: Review::default(),
             mode: Mode::Manager,
             import: None,
             export: None,
@@ -151,6 +149,8 @@ impl ProjectScreen {
         if let Err(e) = result {
             status.error(format!("Reading project failed: {e:#}"));
         }
+        self.review.invalidate();
+        self.thumbs.retry_missing();
     }
 
     fn busy(&self) -> bool {
@@ -158,6 +158,7 @@ impl ProjectScreen {
     }
 
     fn poll_jobs(&mut self, status: &mut Status) {
+        self.review.poll(&mut self.thumbs, status);
         let mut imported = None;
         if let Some(run) = &mut self.import {
             loop {
@@ -238,6 +239,14 @@ impl ProjectScreen {
     /// Returns `true` when the project should be closed.
     pub fn ui(&mut self, ui: &mut egui::Ui, ff: Option<&Ffmpeg>, status: &mut Status) -> bool {
         self.poll_jobs(status);
+        // The tab stays selected while labeling: Review means the labeler was opened from it.
+        if self.tab == Tab::Review
+            && !matches!(self.mode, Mode::Manager)
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace))
+        {
+            self.mode = Mode::Manager;
+            self.refresh(status);
+        }
         match std::mem::replace(&mut self.mode, Mode::Manager) {
             Mode::Manager => {}
             Mode::Photo(l) => {
@@ -272,10 +281,26 @@ impl ProjectScreen {
         });
         let mut open = None;
         let mut delete = None;
+        self.thumbs.begin_frame();
         egui::CentralPanel::default().show(ui, |ui| {
             let list = match self.tab {
-                MediaKind::Photo => &self.photos,
-                MediaKind::Video => &self.videos,
+                Tab::Media(MediaKind::Photo) => &self.photos,
+                Tab::Media(MediaKind::Video) => &self.videos,
+                Tab::Review => {
+                    let (photos, videos) = (&self.photos, &self.videos);
+                    if let Err(e) = self.review.load(&self.project, photos, videos, ff, &ctx) {
+                        status.error(format!("Reading labels failed: {e:#}"));
+                    }
+                    open = self.review.ui(
+                        ui,
+                        &self.project,
+                        photos,
+                        videos,
+                        &self.labels,
+                        &mut self.thumbs,
+                    );
+                    return;
+                }
             };
             let items: Vec<&MediaItem> = list.iter().filter(|m| self.filter.keeps(m)).collect();
             if items.is_empty() {
@@ -286,44 +311,27 @@ impl ProjectScreen {
                 });
                 return;
             }
-            let cols = ((ui.available_width() / CELL.x).floor() as usize).max(1);
-            let rows = items.len().div_ceil(cols);
-            let mut budget = THUMB_LOADS_PER_FRAME;
-            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-            egui::ScrollArea::vertical().auto_shrink(false).show_rows(
-                ui,
-                CELL.y,
-                rows,
-                |ui, range| {
-                    for row in range {
-                        ui.horizontal(|ui| {
-                            for item in items.iter().skip(row * cols).take(cols) {
-                                let resp =
-                                    cell(ui, item, &mut self.thumbs, &self.project, &mut budget);
-                                if resp.double_clicked() {
-                                    open = Some((*item).clone());
-                                }
-                                resp.context_menu(|ui| {
-                                    if ui.button("Delete from project").clicked() {
-                                        delete = Some((*item).clone());
-                                        ui.close();
-                                    }
-                                });
-                            }
-                        });
+            thumbs::grid(ui, "media_grid", CELL, items.len(), |ui, i| {
+                let item = items[i];
+                let tex = self.thumbs.get(ui.ctx(), &self.project, item, None);
+                let resp = cell(ui, item, tex.as_ref());
+                if resp.double_clicked() {
+                    open = Some((item.clone(), None));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Delete from project").clicked() {
+                        delete = Some(item.clone());
+                        ui.close();
                     }
-                },
-            );
-            if budget == 0 {
-                ui.ctx().request_repaint();
-            }
+                });
+            });
         });
 
         if let Some(item) = delete {
             self.dialog = Some(Dialog::ConfirmDelete(item));
         }
-        if let Some(item) = open {
-            self.open_item(item, ff, &ctx, status);
+        if let Some((item, frame)) = open {
+            self.open_item(item, frame, ff, &ctx, status);
         }
         self.dialogs(&ctx, ff, status);
         self.progress(&ctx);
@@ -335,16 +343,50 @@ impl ProjectScreen {
         ui.separator();
         ui.selectable_value(
             &mut self.tab,
-            MediaKind::Photo,
+            Tab::Media(MediaKind::Photo),
             format!("Photos ({})", self.photos.len()),
         );
         ui.selectable_value(
             &mut self.tab,
-            MediaKind::Video,
+            Tab::Media(MediaKind::Video),
             format!("Videos ({})", self.videos.len()),
         );
+        ui.selectable_value(
+            &mut self.tab,
+            Tab::Review,
+            format!("Review ({})", self.stats.labeled()),
+        );
         ui.separator();
-        let list = match self.tab {
+        match self.tab {
+            Tab::Media(kind) => {
+                self.media_tools(ui, kind, ff, status);
+                ui.separator();
+            }
+            Tab::Review => {
+                if let Some((done, total)) = self.review.progress() {
+                    ui.label(format!("Preparing previews: {done} / {total}"));
+                    ui.separator();
+                }
+            }
+        }
+        if ui.button("Labels…").clicked() {
+            self.dialog = Some(Dialog::Labels(LabelsDialog::new(self.labels.clone())));
+        }
+        if ui.button("Export…").clicked() {
+            self.dialog = Some(Dialog::Export(ExportDialog::default()));
+        }
+        ui.button("Close project").clicked()
+    }
+
+    /// Filters, import buttons and "Start labeling" of the Photos and Videos tabs.
+    fn media_tools(
+        &mut self,
+        ui: &mut egui::Ui,
+        kind: MediaKind,
+        ff: Option<&Ffmpeg>,
+        status: &mut Status,
+    ) {
+        let list = match kind {
             MediaKind::Photo => &self.photos,
             MediaKind::Video => &self.videos,
         };
@@ -368,7 +410,7 @@ impl ProjectScreen {
         ui.separator();
 
         let mut files: Option<Vec<PathBuf>> = None;
-        match self.tab {
+        match kind {
             MediaKind::Photo => {
                 if ui.button("Add photos…").clicked() {
                     files = rfd::FileDialog::new()
@@ -426,7 +468,7 @@ impl ProjectScreen {
                 self.import = Some(Running {
                     job: spawn_import(
                         self.project.root.clone(),
-                        self.tab,
+                        kind,
                         files,
                         ff.cloned(),
                         ui.ctx().clone(),
@@ -435,20 +477,13 @@ impl ProjectScreen {
                 });
             }
         }
-
-        ui.separator();
-        if ui.button("Labels…").clicked() {
-            self.dialog = Some(Dialog::Labels(LabelsDialog::new(self.labels.clone())));
-        }
-        if ui.button("Export…").clicked() {
-            self.dialog = Some(Dialog::Export(ExportDialog::default()));
-        }
-        ui.button("Close project").clicked()
     }
 
+    /// `frame`: for videos, open only this frame instead of the whole video.
     fn open_item(
         &mut self,
         item: MediaItem,
+        frame: Option<u32>,
         ff: Option<&Ffmpeg>,
         ctx: &egui::Context,
         status: &mut Status,
@@ -464,7 +499,7 @@ impl ProjectScreen {
                     status.error("ffmpeg/ffprobe not found: videos cannot be opened");
                     return;
                 };
-                match VideoLabeler::open(item, &self.project, ff, ctx) {
+                match VideoLabeler::open(item, frame, &self.project, ff, ctx) {
                     Ok(l) => self.mode = Mode::Video(Box::new(l)),
                     Err(e) => status.error(format!("Opening video failed: {e:#}")),
                 }
@@ -494,11 +529,12 @@ impl ProjectScreen {
                 close |= resp.should_close();
                 if confirmed {
                     close = true;
+                    self.review.stop();
                     match self.project.delete_media(item.id) {
                         Ok(()) => status.info(format!("Deleted {}", item.original_name)),
                         Err(e) => status.error(format!("Delete failed: {e:#}")),
                     }
-                    self.thumbs.remove(&item.id);
+                    self.thumbs.forget_media(item.id);
                 }
             }
             Dialog::Report { title, text } => {
@@ -584,17 +620,8 @@ impl ProjectScreen {
     }
 }
 
-fn cell(
-    ui: &mut egui::Ui,
-    item: &MediaItem,
-    thumbs: &mut HashMap<i64, Option<TextureHandle>>,
-    project: &Project,
-    budget: &mut usize,
-) -> egui::Response {
+fn cell(ui: &mut egui::Ui, item: &MediaItem, tex: Option<&TextureHandle>) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(CELL, Sense::click());
-    if !ui.is_rect_visible(rect) {
-        return resp;
-    }
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     if resp.hovered() {
@@ -604,32 +631,7 @@ fn cell(
         rect.min + vec2((CELL.x - THUMB) / 2.0, 8.0),
         vec2(THUMB, THUMB),
     );
-    let tex = match thumbs.get(&item.id) {
-        Some(t) => t.clone(),
-        None if *budget > 0 => {
-            *budget -= 1;
-            let t = load_thumb(ui.ctx(), project, item);
-            thumbs.insert(item.id, t.clone());
-            t
-        }
-        None => None,
-    };
-    match tex {
-        Some(t) => {
-            let [w, h] = t.resolution().map(|v| v as f32);
-            let scale = (THUMB / w).min(THUMB / h);
-            let r = Rect::from_center_size(thumb_area.center(), vec2(w, h) * scale);
-            painter.image(
-                t.id(),
-                r,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-        None => {
-            painter.rect_filled(thumb_area, 2.0, Color32::from_gray(70));
-        }
-    }
+    thumbs::paint_thumb(&painter, thumb_area, [item.width, item.height], tex);
     if item.labeled_frames > 0 {
         painter.rect_stroke(
             thumb_area,
@@ -649,18 +651,13 @@ fn cell(
         painter.rect_filled(br, 3.0, Color32::from_rgb(80, 220, 100));
         painter.galley(br.min + vec2(3.0, 1.0), galley, Color32::BLACK);
     }
-    let mut job = LayoutJob::simple_singleline(
+    thumbs::paint_caption(
+        &painter,
+        rect,
+        thumb_area.bottom() + 8.0,
         item.original_name.clone(),
-        FontId::proportional(13.0),
         visuals.text_color(),
     );
-    job.wrap = TextWrapping::truncate_at_width(CELL.x - 12.0);
-    let galley = painter.layout_job(job);
-    let pos = pos2(
-        rect.center().x - galley.size().x / 2.0,
-        thumb_area.bottom() + 8.0,
-    );
-    painter.galley(pos, galley, visuals.text_color());
     let details = match item.kind {
         MediaKind::Photo => format!("{}×{}", item.width, item.height),
         MediaKind::Video => format!(

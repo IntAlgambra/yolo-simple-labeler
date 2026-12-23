@@ -9,6 +9,7 @@ A small desktop tool for drawing bounding boxes on photos and video frames and e
 - Photos (`jpg`, `jpeg`, `png`, `bmp`, `webp`) and videos (`mp4`) are imported by copy. Duplicate files are found by content hash and skipped.
 - You can label photos one after another in a queue, or pick any single photo or video frame.
 - Videos play frame-accurately at 0.25×–4×. You can label any paused frame, and copying boxes from the previous labeled frame makes tracking an object quick.
+- A review tab shows every labeled photo and video frame with its boxes in one grid.
 - Export writes a ready-to-train YOLO dataset (`data.yaml`, `images/`, `labels/`) with a configurable, deterministic train/val split.
 - It ships as one native executable with no runtime and no installer.
 
@@ -57,7 +58,7 @@ On the start screen:
 
 ### 2. Import media
 
-The project screen has a **Photos** tab and a **Videos** tab. Each tab can show **All**, **Labeled** or **Unlabeled** items.
+The project screen has a **Photos** tab, a **Videos** tab and a [**Review**](#5-review-labeled-data) tab. The Photos and Videos tabs can show **All**, **Labeled** or **Unlabeled** items.
 
 A line under the toolbar shows project statistics: how many images are labeled (labeled photos plus labeled video frames, i.e. what an export would contain) and how many of them are negative samples (labeled with no boxes), with their percentage.
 
@@ -82,7 +83,7 @@ To remove an item and its labels, right-click a thumbnail and choose **Delete fr
 | Left click / drag | Select or move a box. Drag a handle of the selected box to resize it. |
 | `Del` / `Esc` | Delete the selected box / deselect |
 | Mouse wheel, middle drag, `Home` | Zoom at the cursor, pan, fit to window |
-| `Enter` | Save and move to the next photo (in single mode, save and go back) |
+| `Ctrl+S` | Save and move to the next photo (in single mode, save and go back) |
 | **Back** | Return to the grid without saving (`● unsaved` warns you about pending edits) |
 
 Saving a photo with no boxes still marks it as labeled, as a negative example.
@@ -98,9 +99,9 @@ Double-click a video to open it.
 | Timeline click or drag | Seek. Ticks mark labeled frames. |
 | **⏮ prev labeled / next labeled ⏭** | Jump between labeled frames |
 | `C` | Copy the boxes of the nearest earlier labeled frame onto this frame |
-| `Enter` | Mark the current frame as labeled even if it has no boxes (a negative example) |
+| `Ctrl+S` | Mark the current frame as labeled even if it has no boxes (a negative example) |
 
-Boxes can be edited only while the video is paused, with the same controls as for photos. Every box change is saved as soon as it is finished: drawing a box marks the frame (and the video) as labeled without pressing `Enter`. Deleting the last box of a frame makes it unlabeled again, unless you press `Enter` to keep it as an empty labeled frame.
+Boxes can be edited only while the video is paused, with the same controls as for photos. Every box change is saved as soon as it is finished: drawing a box marks the frame (and the video) as labeled without pressing `Ctrl+S`. Deleting the last box of a frame makes it unlabeled again, unless you press `Ctrl+S` to keep it as an empty labeled frame.
 
 ### Crop tool
 
@@ -128,11 +129,21 @@ In a video, a crop applies to an interval of frames, for videos whose picture is
 - Cropped intervals are marked with an orange band under the timeline.
 - When labeled frames have boxes outside their crop, a red **⚠ N frame(s) not exported ⏭** button appears in the toolbar. Click it to go to the next such frame.
 
-### 5. Edit labels
+### 5. Review labeled data
+
+The **Review** tab shows all labeled photos and every labeled video frame as pictures with their boxes. Cropped-out parts are darkened. Hover over a picture to see its labels.
+
+- Double-click a photo or a frame to open it for labeling. A video frame opens on its own, without playback controls.
+- **Jump to video file** (video frames only) switches to labeling the whole video, starting at that frame.
+- `Backspace` or **Back** returns to the review page. As in the other tabs, this drops unsaved photo edits; `Ctrl+S` saves and goes back. Box changes in video frames are saved automatically.
+
+Previews of video frames are made in the background the first time they are needed (this requires ffmpeg) and are kept in the project folder.
+
+### 6. Edit labels
 
 **Labels…** lets you rename labels and add new ones. Labels can't be deleted or reordered, because their order sets the YOLO class index that saved boxes refer to.
 
-### 6. Export
+### 7. Export
 
 **Export…** asks for a validation percentage (5–50 %, default 20) and writes:
 
@@ -161,7 +172,7 @@ yolo detect train data=<project>/export/data.yaml model=yolo11n.pt
 <name>/
   project.sqlite   labels, media index, labeled frames, boxes
   media/           imported originals, named <hash16>.<ext>
-  thumbs/          256 px JPEG thumbnails
+  thumbs/          256 px JPEG thumbnails of media and labeled video frames
   export/          last YOLO export
 ```
 
@@ -179,10 +190,13 @@ src/
   editor.rs             pure box-editing logic (create/select/move/resize/relabel)
   ffmpeg.rs             ffmpeg/ffprobe discovery, frame timestamps, raw frame streams
   video.rs              background frame-serving worker with cache
+  previews.rs           background thumbnails of labeled video frames
   export.rs             YOLO export and train/val split
   ui/
     start.rs            new/open project
     manager.rs          media grid, tabs, filters, jobs, context menu
+    review.rs           review tab: labeled photos and frames with boxes
+    thumbs.rs           thumbnail textures and grid layout
     canvas.rs           image view: zoom/pan, drawing, input → editor ops
     photo_labeler.rs    photo queue / single-photo mode
     video_labeler.rs    playback, timeline, per-frame labeling
@@ -238,3 +252,4 @@ The tests cover:
 - the box editor rules
 - ffprobe timestamps and frame-exact seeking, using a video generated with ffmpeg (these tests are skipped if ffmpeg isn't installed)
 - the train/val split and end-to-end export of photos and video frames
+- previews of labeled video frames

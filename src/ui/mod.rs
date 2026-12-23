@@ -2,7 +2,9 @@ pub mod canvas;
 pub mod dialogs;
 pub mod manager;
 pub mod photo_labeler;
+pub mod review;
 pub mod start;
+pub mod thumbs;
 pub mod video_labeler;
 
 /// Last message shown in the bottom status line.

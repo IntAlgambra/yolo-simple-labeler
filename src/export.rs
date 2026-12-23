@@ -4,17 +4,14 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use eframe::egui::{self, Rect};
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::ImageFormat;
 
 use crate::editor::BBox;
-use crate::ffmpeg::{Ffmpeg, FrameStream};
+use crate::ffmpeg::{Ffmpeg, FrameReader};
 use crate::media;
 use crate::project::{MediaItem, MediaKind, Project};
-
-/// Forward distance served by reading on instead of re-seeking.
-const MAX_READ_AHEAD: usize = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Split {
@@ -288,8 +285,7 @@ pub fn run_export(
         dir: dir.clone(),
         skipped,
     };
-    let mut stream: Option<(i64, FrameStream)> = None;
-    let mut buf = Vec::new();
+    let mut reader: Option<(i64, FrameReader)> = None;
     for (n, (item, split)) in items.iter().zip(&splits).enumerate() {
         progress(n, total);
         let m = &item.media;
@@ -330,45 +326,27 @@ pub fn run_export(
                 stem
             }
             MediaKind::Video => {
-                let target = item.frame as usize;
-                let reuse = stream.as_ref().is_some_and(|(id, s)| {
-                    *id == m.id && s.next_frame <= target && target - s.next_frame <= MAX_READ_AHEAD
-                });
-                if !reuse {
-                    let times = p.frame_times(m.id)?;
-                    if target >= times.len() {
-                        bail!("Frame {target} of {} is out of range", m.original_name);
-                    }
-                    let s = FrameStream::start(
-                        ff.unwrap(),
-                        &p.media_path(m),
-                        &times,
-                        target,
-                        m.width,
-                        m.height,
-                    )?;
-                    stream = Some((m.id, s));
+                if reader.as_ref().is_none_or(|(id, _)| *id != m.id) {
+                    let (path, times) = (p.media_path(m), p.frame_times(m.id)?);
+                    let ff = ff.unwrap().clone();
+                    reader = Some((m.id, FrameReader::new(ff, path, times, m.width, m.height)));
                 }
-                let s = &mut stream.as_mut().unwrap().1;
-                while s.next_frame <= target {
-                    if !s.read_next(&mut buf)? {
-                        bail!("Frame {target} of {} could not be decoded", m.original_name);
-                    }
-                }
-                let rgba = RgbaImage::from_raw(m.width, m.height, std::mem::take(&mut buf))
-                    .ok_or_else(|| anyhow!("Bad frame size in {}", m.original_name))?;
-                let img = DynamicImage::ImageRgba8(rgba);
+                let img = reader
+                    .as_mut()
+                    .unwrap()
+                    .1
+                    .read(item.frame as usize)
+                    .with_context(|| format!("Reading {}", m.original_name))?;
                 let cropped = crop.map(|[x, y, w, h]| img.crop_imm(x, y, w, h));
                 let stem = format!("vid_{:06}_f{:07}", m.id, item.frame);
                 let name = format!("{stem}.jpg");
                 for d in split.dirs() {
                     media::write_jpeg(
-                        cropped.as_ref().unwrap_or(&img),
+                        cropped.as_ref().unwrap_or(img),
                         &dir.join("images").join(d).join(&name),
                         95,
                     )?;
                 }
-                buf = img.into_bytes();
                 stem
             }
         };
@@ -388,7 +366,6 @@ pub fn run_export(
             }
         }
     }
-    drop(stream);
     std::fs::write(dir.join("data.yaml"), data_yaml(&dir, &labels)?)?;
     progress(total, total);
     Ok(summary)

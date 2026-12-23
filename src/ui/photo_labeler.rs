@@ -95,7 +95,7 @@ impl PhotoLabeler {
             labels.len(),
             true,
         );
-        let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let save = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
         let mut back = false;
         let item = &self.queue[self.pos];
 
@@ -166,7 +166,7 @@ impl PhotoLabeler {
         if back {
             return None;
         }
-        if !enter {
+        if !save {
             return Some(self);
         }
         if let Err(e) = project.save_frame(item.id, 0, &self.editor.boxes) {

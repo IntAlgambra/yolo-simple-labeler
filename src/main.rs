@@ -6,6 +6,7 @@ mod export;
 mod ffmpeg;
 mod import;
 mod media;
+mod previews;
 mod project;
 mod recent;
 mod ui;

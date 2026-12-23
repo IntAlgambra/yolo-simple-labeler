@@ -22,6 +22,9 @@ const SPEEDS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
 
 pub struct VideoLabeler {
     item: MediaItem,
+    /// Opened for one labeled frame: no playback or stepping until the user asks for
+    /// the whole video.
+    single_frame: bool,
     times: Arc<Vec<f64>>,
     frame_count: usize,
     player: Player,
@@ -44,7 +47,7 @@ pub struct VideoLabeler {
 
 /// Persist the boxes of one video frame and mirror the result into `labeled`.
 /// Frames with boxes are always stored. An empty frame is stored as labeled only when
-/// `explicit` (Enter); otherwise it becomes unlabeled (e.g. its last box was deleted).
+/// `explicit` (Ctrl+S); otherwise it becomes unlabeled (e.g. its last box was deleted).
 fn store_frame(
     project: &Project,
     labeled: &mut BTreeMap<u32, Vec<BBox>>,
@@ -71,8 +74,10 @@ fn fmt_time(t: f64) -> String {
 }
 
 impl VideoLabeler {
+    /// `frame`: open only this frame instead of the whole video.
     pub fn open(
         item: MediaItem,
+        frame: Option<u32>,
         project: &Project,
         ff: &Ffmpeg,
         ctx: &egui::Context,
@@ -98,13 +103,15 @@ impl VideoLabeler {
             TextureOptions::LINEAR,
         );
         let editor = BoxEditor::new(Vec::new(), item.width, item.height);
-        let crop = CropEditor::new(item.crops.at(0), item.width, item.height);
+        let current = frame.map_or(0, |f| (f as usize).min(times.len() - 1));
+        let crop = CropEditor::new(item.crops.at(current as u32), item.width, item.height);
         player.set_grayscale(!item.crops.is_empty());
         Ok(Self {
+            single_frame: frame.is_some(),
             frame_count: times.len(),
             times,
             player,
-            current: 0,
+            current,
             requested: None,
             shown: None,
             texture,
@@ -314,9 +321,12 @@ impl VideoLabeler {
     }
 
     /// Save the editor's boxes for the frame they belong to (`shown`).
-    /// `explicit` = Enter: also marks a frame without boxes as labeled.
-    fn save(&mut self, project: &Project, status: &mut Status, explicit: bool) {
-        let Some(shown) = self.shown else { return };
+    /// `explicit` = Ctrl+S: also marks a frame without boxes as labeled.
+    /// Returns whether the frame was saved.
+    fn save(&mut self, project: &Project, status: &mut Status, explicit: bool) -> bool {
+        let Some(shown) = self.shown else {
+            return false;
+        };
         let f = shown as u32;
         match store_frame(
             project,
@@ -331,8 +341,12 @@ impl VideoLabeler {
                 if explicit {
                     status.info(format!("Frame {} saved", shown + 1));
                 }
+                true
             }
-            Err(e) => status.error(format!("Saving frame failed: {e:#}")),
+            Err(e) => {
+                status.error(format!("Saving frame failed: {e:#}"));
+                false
+            }
         }
     }
 
@@ -374,23 +388,25 @@ impl VideoLabeler {
         self.poll_player(&ctx, status);
         self.advance_playback(&ctx);
 
-        let (space, left, right, enter, copy) = ui.input_mut(|i| {
+        let (space, left, right, save, copy) = ui.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::Space),
                 i.consume_key(Modifiers::NONE, Key::ArrowLeft),
                 i.consume_key(Modifiers::NONE, Key::ArrowRight),
-                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::COMMAND, Key::S),
                 i.consume_key(Modifiers::NONE, Key::C),
             )
         });
-        if space {
-            self.toggle_play();
-        }
-        if left {
-            self.step(-1);
-        }
-        if right {
-            self.step(1);
+        if !self.single_frame {
+            if space {
+                self.toggle_play();
+            }
+            if left {
+                self.step(-1);
+            }
+            if right {
+                self.step(1);
+            }
         }
         let editable = !self.playing && self.shown == Some(self.current);
         canvas::handle_keys(
@@ -404,14 +420,22 @@ impl VideoLabeler {
         if editable && copy {
             self.copy_previous(status);
         }
-        if editable && enter {
-            self.save(project, status, true);
-        }
-
         let mut back = false;
+        if editable && save {
+            // Like a single photo: save and go back.
+            back = self.save(project, status, true) && self.single_frame;
+        }
         egui::Panel::top("video_top").show(ui, |ui| {
             ui.horizontal(|ui| {
-                back = ui.button("⬅ Back").clicked();
+                back |= ui.button("⬅ Back").clicked();
+                if self.single_frame
+                    && ui
+                        .button("Jump to video file")
+                        .on_hover_text("Label the whole video, starting at this frame")
+                        .clicked()
+                {
+                    self.single_frame = false;
+                }
                 ui.separator();
                 ui.strong(&self.item.original_name);
                 ui.separator();
@@ -436,7 +460,7 @@ impl VideoLabeler {
                 let size = [self.item.width, self.item.height];
                 canvas::outside_warning(ui, &self.editor.boxes, self.crop.rect, size);
                 let bad = self.frames_outside_crop();
-                if !bad.is_empty() {
+                if !bad.is_empty() && !self.single_frame {
                     let cur = self.current as u32;
                     let next = bad.iter().find(|f| **f > cur).unwrap_or(&bad[0]);
                     if ui
@@ -456,61 +480,9 @@ impl VideoLabeler {
                 }
             });
         });
-        egui::Panel::bottom("video_controls").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.timeline(ui);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        self.prev_labeled().is_some(),
-                        egui::Button::new("⏮ prev labeled"),
-                    )
-                    .clicked()
-                    && let Some(f) = self.prev_labeled()
-                {
-                    self.playing = false;
-                    self.seek(f);
-                }
-                if ui.button("◀").on_hover_text("Previous frame (←)").clicked() {
-                    self.step(-1);
-                }
-                let play = if self.playing {
-                    "⏸ Pause"
-                } else {
-                    "▶ Play"
-                };
-                if ui.button(play).on_hover_text("Space").clicked() {
-                    self.toggle_play();
-                }
-                if ui.button("▶").on_hover_text("Next frame (→)").clicked() {
-                    self.step(1);
-                }
-                if ui
-                    .add_enabled(
-                        self.next_labeled().is_some(),
-                        egui::Button::new("next labeled ⏭"),
-                    )
-                    .clicked()
-                    && let Some(f) = self.next_labeled()
-                {
-                    self.playing = false;
-                    self.seek(f);
-                }
-                ui.separator();
-                let before = self.speed;
-                egui::ComboBox::from_id_salt("speed")
-                    .selected_text(format!("{}×", self.speed))
-                    .show_ui(ui, |ui| {
-                        for s in SPEEDS {
-                            ui.selectable_value(&mut self.speed, s, format!("{s}×"));
-                        }
-                    });
-                if self.speed != before {
-                    self.play_origin = (Instant::now(), self.current);
-                }
-            });
-            ui.add_space(4.0);
-        });
+        if !self.single_frame {
+            egui::Panel::bottom("video_controls").show(ui, |ui| self.controls(ui));
+        }
         egui::Panel::right("video_labels")
             .resizable(false)
             .default_size(220.0)
@@ -518,12 +490,19 @@ impl VideoLabeler {
                 canvas::label_panel(ui, &mut self.editor, &self.crop, labels, editable);
                 if self.crop.active {
                     self.crop_interval_panel(ui, project, status, editable);
+                } else if self.single_frame {
+                    ui.small(
+                        "C: copy boxes from previous labeled frame\n\
+                         Box changes are saved automatically.\n\
+                         Ctrl+S: save (also with no boxes) and go back\n\
+                         Backspace: back to review",
+                    );
                 } else {
                     ui.small(
                         "Space: play/pause   ←/→: step\n\
                          C: copy boxes from previous labeled frame\n\
                          Box changes are saved automatically.\n\
-                         Enter: mark frame labeled (also with no boxes)\n\
+                         Ctrl+S: mark frame labeled (also with no boxes)\n\
                          Editing is available while paused.",
                     );
                 }
@@ -548,7 +527,7 @@ impl VideoLabeler {
             let rect = self.crop.rect;
             self.edit_crops(project, status, |t, f| t.set(f, rect));
         }
-        // Box edits are stored as soon as they are finished; Enter is only needed
+        // Box edits are stored as soon as they are finished; Ctrl+S is only needed
         // to mark a frame without objects as labeled.
         if self.editor.dirty && !self.editor.is_dragging() {
             self.save(project, status, false);
@@ -559,6 +538,63 @@ impl VideoLabeler {
             self.requested = Some(self.current);
         }
         !back
+    }
+
+    /// Timeline and playback buttons.
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        self.timeline(ui);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    self.prev_labeled().is_some(),
+                    egui::Button::new("⏮ prev labeled"),
+                )
+                .clicked()
+                && let Some(f) = self.prev_labeled()
+            {
+                self.playing = false;
+                self.seek(f);
+            }
+            if ui.button("◀").on_hover_text("Previous frame (←)").clicked() {
+                self.step(-1);
+            }
+            let play = if self.playing {
+                "⏸ Pause"
+            } else {
+                "▶ Play"
+            };
+            if ui.button(play).on_hover_text("Space").clicked() {
+                self.toggle_play();
+            }
+            if ui.button("▶").on_hover_text("Next frame (→)").clicked() {
+                self.step(1);
+            }
+            if ui
+                .add_enabled(
+                    self.next_labeled().is_some(),
+                    egui::Button::new("next labeled ⏭"),
+                )
+                .clicked()
+                && let Some(f) = self.next_labeled()
+            {
+                self.playing = false;
+                self.seek(f);
+            }
+            ui.separator();
+            let before = self.speed;
+            egui::ComboBox::from_id_salt("speed")
+                .selected_text(format!("{}×", self.speed))
+                .show_ui(ui, |ui| {
+                    for s in SPEEDS {
+                        ui.selectable_value(&mut self.speed, s, format!("{s}×"));
+                    }
+                });
+            if self.speed != before {
+                self.play_origin = (Instant::now(), self.current);
+            }
+        });
+        ui.add_space(4.0);
     }
 
     fn timeline(&mut self, ui: &mut egui::Ui) {
@@ -622,7 +658,7 @@ mod tests {
         let v = insert_dummy(&p, MediaKind::Video, 1);
         let mut labeled = BTreeMap::new();
 
-        // a box marks the frame labeled without Enter
+        // a box marks the frame labeled without Ctrl+S
         store_frame(&p, &mut labeled, v, 1, &[bx()], false).unwrap();
         assert_eq!(p.boxes_for(v).unwrap()[&1], vec![bx()]);
         assert_eq!(p.list_media(MediaKind::Video).unwrap()[0].labeled_frames, 1);
@@ -636,7 +672,7 @@ mod tests {
         store_frame(&p, &mut labeled, v, 2, &[], false).unwrap();
         assert!(p.boxes_for(v).unwrap().is_empty());
 
-        // Enter on an empty frame marks it labeled with no objects
+        // Ctrl+S on an empty frame marks it labeled with no objects
         store_frame(&p, &mut labeled, v, 2, &[], true).unwrap();
         assert!(p.boxes_for(v).unwrap()[&2].is_empty());
         assert_eq!(labeled.keys().copied().collect::<Vec<_>>(), vec![2]);
