@@ -27,6 +27,13 @@ struct Item {
     boxes: Vec<BBox>,
 }
 
+fn media_of<'a>(item: &Item, photos: &'a [MediaItem], videos: &'a [MediaItem]) -> &'a MediaItem {
+    match item.frame {
+        None => &photos[item.media],
+        Some(_) => &videos[item.media],
+    }
+}
+
 #[derive(Default)]
 pub struct Review {
     /// `None` = to be read from the project when the tab is shown.
@@ -112,6 +119,36 @@ impl Review {
         Ok(())
     }
 
+    /// The photo, or video and frame, shown before or after the given one.
+    pub fn neighbor<'a>(
+        &self,
+        photos: &'a [MediaItem],
+        videos: &'a [MediaItem],
+        (media_id, frame): (i64, Option<u32>),
+        forward: bool,
+    ) -> Option<(&'a MediaItem, Option<u32>)> {
+        let items = self.items.as_deref()?;
+        let at = items
+            .iter()
+            .position(|i| i.frame == frame && media_of(i, photos, videos).id == media_id)?;
+        let next = if forward { at + 1 } else { at.checked_sub(1)? };
+        items
+            .get(next)
+            .map(|i| (media_of(i, photos, videos), i.frame))
+    }
+
+    /// Drop a deleted photo or frame, without reading the project again.
+    pub fn remove(
+        &mut self,
+        photos: &[MediaItem],
+        videos: &[MediaItem],
+        (media_id, frame): (i64, Option<u32>),
+    ) {
+        if let Some(items) = &mut self.items {
+            items.retain(|i| i.frame != frame || media_of(i, photos, videos).id != media_id);
+        }
+    }
+
     /// Returns the double-clicked photo, or video and frame.
     pub fn ui(
         &self,
@@ -127,10 +164,6 @@ impl Review {
             ui.label("Nothing labeled yet.");
             return None;
         }
-        let media_of = |item: &Item| match item.frame {
-            None => &photos[item.media],
-            Some(_) => &videos[item.media],
-        };
         let placeholder = if self.job.is_some() {
             "Loading…"
         } else {
@@ -139,7 +172,7 @@ impl Review {
         let mut open = None;
         let visible = thumbs::grid(ui, "review_grid", CELL, items.len(), |ui, i| {
             let item = &items[i];
-            let media = media_of(item);
+            let media = media_of(item, photos, videos);
             let tex = thumbs.get(ui.ctx(), project, media, item.frame);
             if cell(ui, item, media, labels, tex.as_ref(), placeholder).double_clicked() {
                 open = Some((media.clone(), item.frame));
@@ -148,7 +181,7 @@ impl Review {
         thumbs.trim(|key| {
             items[visible.clone()]
                 .iter()
-                .any(|i| (media_of(i).id, i.frame) == key)
+                .any(|i| (media_of(i, photos, videos).id, i.frame) == key)
         });
         open
     }

@@ -1,6 +1,7 @@
 //! Project folder layout and SQLite storage.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use eframe::egui::{Rect, pos2};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::cut::kept_before;
 use crate::editor::{BBox, CropTrack};
 
 const SCHEMA: &str = "
@@ -188,6 +190,54 @@ fn frame_box(r: &rusqlite::Row) -> rusqlite::Result<(u32, BBox)> {
             y1: r.get(5)?,
         },
     ))
+}
+
+/// Mark a frame labeled and replace its boxes; call inside a transaction.
+fn write_frame(conn: &Connection, media_id: i64, frame_index: u32, boxes: &[BBox]) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO labeled_frames (media_id, frame_index) VALUES (?1, ?2)",
+        params![media_id, frame_index],
+    )?;
+    conn.execute(
+        "DELETE FROM boxes WHERE media_id = ?1 AND frame_index = ?2",
+        params![media_id, frame_index],
+    )?;
+    let mut st = conn.prepare(
+        "INSERT INTO boxes (media_id, frame_index, class_index, x0, y0, x1, y1)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for b in boxes {
+        st.execute(params![
+            media_id,
+            frame_index,
+            b.class,
+            b.x0,
+            b.y0,
+            b.x1,
+            b.y1
+        ])?;
+    }
+    Ok(())
+}
+
+/// Replace the crop intervals of a media item; call inside a transaction.
+fn write_crops(conn: &Connection, media_id: i64, crops: &CropTrack) -> Result<()> {
+    conn.execute("DELETE FROM crops WHERE media_id = ?1", params![media_id])?;
+    let mut st = conn.prepare(
+        "INSERT INTO crops (media_id, start_frame, x0, y0, x1, y1)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for (start, rect) in crops.keys() {
+        st.execute(params![
+            media_id,
+            start,
+            rect.map(|r| r.min.x),
+            rect.map(|r| r.min.y),
+            rect.map(|r| r.max.x),
+            rect.map(|r| r.max.y)
+        ])?;
+    }
+    Ok(())
 }
 
 fn remove_if_exists(path: &Path) -> Result<()> {
@@ -379,23 +429,44 @@ impl Project {
     /// Replace the crop intervals of a media item.
     pub fn set_crops(&self, media_id: i64, crops: &CropTrack) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM crops WHERE media_id = ?1", params![media_id])?;
-        {
-            let mut st = tx.prepare(
-                "INSERT INTO crops (media_id, start_frame, x0, y0, x1, y1)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for (start, rect) in crops.keys() {
-                st.execute(params![
-                    media_id,
-                    start,
-                    rect.map(|r| r.min.x),
-                    rect.map(|r| r.min.y),
-                    rect.map(|r| r.max.x),
-                    rect.map(|r| r.max.y)
-                ])?;
+        write_crops(&tx, media_id, crops)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Point a video at a new file without the `removed` frames (sorted, disjoint).
+    /// Labels and crops of the other frames move along; those of removed frames are deleted.
+    pub fn replace_video(
+        &self,
+        item: &MediaItem,
+        stored_name: &str,
+        hash: &str,
+        frame_times: &[f64],
+        removed: &[Range<u32>],
+    ) -> Result<()> {
+        let labeled = self.boxes_for(item.id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE media SET stored_name = ?2, hash = ?3, frame_count = ?4, frame_times = ?5
+             WHERE id = ?1",
+            params![
+                item.id,
+                stored_name,
+                hash,
+                frame_times.len() as i64,
+                f64s_to_bytes(frame_times)
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM labeled_frames WHERE media_id = ?1",
+            params![item.id],
+        )?;
+        for (frame, boxes) in &labeled {
+            if !removed.iter().any(|r| r.contains(frame)) {
+                write_frame(&tx, item.id, kept_before(removed, *frame), boxes)?;
             }
         }
+        write_crops(&tx, item.id, &item.crops.without(removed, item.frame_count))?;
         tx.commit()?;
         Ok(())
     }
@@ -452,31 +523,7 @@ impl Project {
     /// Mark a frame labeled and replace its boxes.
     pub fn save_frame(&self, media_id: i64, frame_index: u32, boxes: &[BBox]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO labeled_frames (media_id, frame_index) VALUES (?1, ?2)",
-            params![media_id, frame_index],
-        )?;
-        tx.execute(
-            "DELETE FROM boxes WHERE media_id = ?1 AND frame_index = ?2",
-            params![media_id, frame_index],
-        )?;
-        {
-            let mut st = tx.prepare(
-                "INSERT INTO boxes (media_id, frame_index, class_index, x0, y0, x1, y1)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            for b in boxes {
-                st.execute(params![
-                    media_id,
-                    frame_index,
-                    b.class,
-                    b.x0,
-                    b.y0,
-                    b.x1,
-                    b.y1
-                ])?;
-            }
-        }
+        write_frame(&tx, media_id, frame_index, boxes)?;
         tx.commit()?;
         Ok(())
     }
@@ -522,10 +569,15 @@ impl Project {
         )?;
         self.conn
             .execute("DELETE FROM media WHERE id = ?1", params![id])?;
-        remove_if_exists(&self.media_dir().join(stored))?;
-        remove_if_exists(&self.thumb_path(&hash))?;
+        self.remove_media_files(&stored, &hash)
+    }
+
+    /// Delete the file, thumbnail and frame previews of media no longer in the database.
+    pub fn remove_media_files(&self, stored_name: &str, hash: &str) -> Result<()> {
+        remove_if_exists(&self.media_dir().join(stored_name))?;
+        remove_if_exists(&self.thumb_path(hash))?;
         // Previews can outlive the label of their frame, so they are found by name.
-        let previews = format!("{}_f", hash16(&hash));
+        let previews = format!("{}_f", hash16(hash));
         for e in std::fs::read_dir(self.thumbs_dir())
             .into_iter()
             .flatten()

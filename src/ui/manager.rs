@@ -1,14 +1,16 @@
 //! Project screen: media grid with filters, review tab, import/export jobs, and labeler modes.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 
 use eframe::egui::{
-    self, Color32, FontId, Id, Key, Modal, Modifiers, ProgressBar, Rect, Sense, Stroke, StrokeKind,
-    TextureHandle, vec2,
+    self, Color32, Event, FontId, Id, Key, Modal, Modifiers, ProgressBar, Rect, Sense, Stroke,
+    StrokeKind, TextureHandle, vec2,
 };
 
+use crate::cut::{CutJob, CutRequest, kept_before, spawn_cut};
 use crate::export::{self, ExportJob, ExportMsg};
 use crate::ffmpeg::Ffmpeg;
 use crate::import::{ImportJob, ImportMsg, ImportReport, spawn_import};
@@ -19,7 +21,7 @@ use crate::ui::dialogs::{DialogOutcome, ExportDialog, ExportInfo, LabelsDialog};
 use crate::ui::photo_labeler::PhotoLabeler;
 use crate::ui::review::Review;
 use crate::ui::thumbs::{self, ThumbCache};
-use crate::ui::video_labeler::VideoLabeler;
+use crate::ui::video_labeler::{Action, VideoLabeler};
 
 const CELL: egui::Vec2 = vec2(176.0, 200.0);
 const THUMB: f32 = 160.0;
@@ -52,6 +54,16 @@ enum Mode {
     Manager,
     Photo(Box<PhotoLabeler>),
     Video(Box<VideoLabeler>),
+    /// The video opened before is being cut; it is opened again afterwards.
+    Cutting(Cutting),
+}
+
+struct Cutting {
+    job: CutJob,
+    media_id: i64,
+    /// Frame shown before the cut.
+    frame: u32,
+    removed: Vec<Range<u32>>,
 }
 
 enum Dialog {
@@ -80,6 +92,8 @@ pub struct ProjectScreen {
     import: Option<Running<ImportJob, (usize, usize, String)>>,
     export: Option<Running<ExportJob, (usize, usize)>>,
     dialog: Option<Dialog>,
+    /// Asking whether to delete the photo or frame opened from the Review tab.
+    confirm_review_delete: bool,
 }
 
 fn report_text(r: &ImportReport) -> String {
@@ -133,6 +147,7 @@ impl ProjectScreen {
             import: None,
             export: None,
             dialog: None,
+            confirm_review_delete: false,
         };
         s.refresh(status);
         s
@@ -241,11 +256,20 @@ impl ProjectScreen {
         self.poll_jobs(status);
         // The tab stays selected while labeling: Review means the labeler was opened from it.
         if self.tab == Tab::Review
-            && !matches!(self.mode, Mode::Manager)
+            && !self.confirm_review_delete
+            && matches!(self.mode, Mode::Photo(_) | Mode::Video(_))
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace))
         {
             self.mode = Mode::Manager;
             self.refresh(status);
+        }
+        if self.tab == Tab::Review {
+            self.review_keys(ui, ff, status);
+            if self.confirm_review_delete {
+                self.review_delete_dialog(ui.ctx(), ff, status);
+                // Drawn before the labeler, which must not react to keys meant for the dialog.
+                ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Key { .. })));
+            }
         }
         match std::mem::replace(&mut self.mode, Mode::Manager) {
             Mode::Manager => {}
@@ -257,11 +281,18 @@ impl ProjectScreen {
                 return false;
             }
             Mode::Video(mut l) => {
-                if l.ui(ui, &self.project, &self.labels, status) {
-                    self.mode = Mode::Video(l);
-                } else {
-                    self.refresh(status);
+                match l.ui(ui, &self.project, &self.labels, status) {
+                    Action::Stay => self.mode = Mode::Video(l),
+                    Action::Back => self.refresh(status),
+                    Action::Cut => match (l.into_cut(), ff) {
+                        (Some(req), Some(ff)) => self.start_cut(req, ff, ui.ctx()),
+                        _ => self.refresh(status),
+                    },
                 }
+                return false;
+            }
+            Mode::Cutting(c) => {
+                self.poll_cut(c, ff, ui.ctx(), status);
                 return false;
             }
         }
@@ -479,7 +510,253 @@ impl ProjectScreen {
         }
     }
 
+    fn start_cut(&mut self, req: CutRequest, ff: &Ffmpeg, ctx: &egui::Context) {
+        // Previews read the file that is about to be replaced.
+        self.review.stop();
+        self.mode = Mode::Cutting(Cutting {
+            media_id: req.item.id,
+            frame: req.frame,
+            removed: req.removals.iter().map(|r| r.frames.clone()).collect(),
+            job: spawn_cut(self.project.root.clone(), ff.clone(), req, ctx.clone()),
+        });
+        // Nothing was drawn for the new mode yet: show its progress dialog at once.
+        ctx.request_repaint();
+    }
+
+    /// Wait for the cut and open the video again, at the frame shown before.
+    fn poll_cut(
+        &mut self,
+        c: Cutting,
+        ff: Option<&Ffmpeg>,
+        ctx: &egui::Context,
+        status: &mut Status,
+    ) {
+        let result = match c.job.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Disconnected) => Err("stopped unexpectedly".to_owned()),
+            Err(TryRecvError::Empty) => {
+                Modal::new(Id::unique("cut_progress")).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.heading("Cutting video…");
+                    });
+                });
+                self.mode = Mode::Cutting(c);
+                return;
+            }
+        };
+        self.thumbs.forget_media(c.media_id);
+        self.refresh(status);
+        let frame = match result {
+            Ok(warning) => {
+                match warning {
+                    None => status.info(format!("Cut out {} part(s)", c.removed.len())),
+                    Some(e) => status.error(format!(
+                        "The video was cut, but its old file could not be deleted: {e}"
+                    )),
+                }
+                kept_before(&c.removed, c.frame)
+            }
+            Err(e) => {
+                status.error(format!("Cutting failed, the video was not changed: {e}"));
+                c.frame
+            }
+        };
+        if let Some(item) = self.videos.iter().find(|m| m.id == c.media_id).cloned() {
+            self.open_item(item, None, ff, ctx, status);
+            if let Mode::Video(l) = &mut self.mode {
+                l.seek(frame as usize);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// The photo, or video and frame, opened on its own; `None` for a whole video.
+    fn open_image(&self) -> Option<(&MediaItem, Option<u32>)> {
+        match &self.mode {
+            Mode::Photo(l) => Some((l.item(), None)),
+            Mode::Video(l) => l.single_frame().map(|f| (l.item(), Some(f))),
+            _ => None,
+        }
+    }
+
+    /// Keys in a photo or single frame opened from the Review tab. Left/Right: go to the one
+    /// before or after it on that tab. Del with no box selected: ask to delete it.
+    /// In a whole video these keys keep their usual meaning.
+    fn review_keys(&mut self, ui: &mut egui::Ui, ff: Option<&Ffmpeg>, status: &mut Status) {
+        if self.confirm_review_delete || self.open_image().is_none() {
+            return;
+        }
+        let del_used = match &self.mode {
+            Mode::Photo(l) => l.uses_delete_key(),
+            Mode::Video(l) => l.uses_delete_key(),
+            _ => true,
+        };
+        let (left, right, del, dragging) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowLeft),
+                i.consume_key(Modifiers::NONE, Key::ArrowRight),
+                !del_used && i.consume_key(Modifiers::NONE, Key::Delete),
+                i.pointer.any_down(),
+            )
+        });
+        // A box or crop being dragged is not finished, so it cannot be saved yet.
+        if dragging {
+            return;
+        }
+        if del {
+            self.confirm_review_delete = true;
+            // Lets the dialog focus its own button.
+            ui.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            return;
+        }
+        if left == right {
+            return;
+        }
+        // The last message was about the open image.
+        *status = Status::default();
+        if let Mode::Photo(l) = &mut self.mode
+            && !l.save_changes(&self.project, status)
+        {
+            return;
+        }
+        if !self.open_neighbor(right, ff, ui.ctx(), status) && !status.error {
+            status.info(if right {
+                "This is the last labeled image"
+            } else {
+                "This is the first labeled image"
+            });
+        }
+    }
+
+    fn review_delete_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        ff: Option<&Ffmpeg>,
+        status: &mut Status,
+    ) {
+        let Some((item, frame)) = self.open_image() else {
+            self.confirm_review_delete = false;
+            return;
+        };
+        let (mut confirmed, mut close) = (false, false);
+        let resp = Modal::new(Id::unique("confirm_review_delete")).show(ctx, |ui| {
+            match frame {
+                Some(f) => {
+                    ui.label(format!(
+                        "Delete frame {} of {} from the dataset?",
+                        f + 1,
+                        item.original_name
+                    ));
+                    ui.label("Its boxes are deleted. The video itself is not changed.");
+                }
+                None => {
+                    ui.label(format!(
+                        "Delete {} and its labels from the project?",
+                        item.original_name
+                    ));
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let ok = ui.button("OK");
+                // Enter confirms.
+                if ui.memory(|m| m.focused().is_none()) {
+                    ok.request_focus();
+                }
+                confirmed = ok.clicked();
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if confirmed || close || resp.should_close() {
+            self.confirm_review_delete = false;
+            ctx.request_repaint();
+        }
+        if confirmed {
+            self.delete_open_image(ff, ctx, status);
+        }
+    }
+
+    /// Delete the open photo, or the labels of the open frame, and go to the next image of the
+    /// Review tab (the previous one after the last, the tab itself if none is left).
+    fn delete_open_image(&mut self, ff: Option<&Ffmpeg>, ctx: &egui::Context, status: &mut Status) {
+        let Some((item, frame)) = self.open_image() else {
+            return;
+        };
+        let key = (item.id, frame);
+        let name = match frame {
+            Some(f) => format!("frame {} of {}", f + 1, item.original_name),
+            None => item.original_name.clone(),
+        };
+        let result = match &mut self.mode {
+            Mode::Video(l) => l.clear_frame(&self.project),
+            _ => self.project.delete_media(key.0),
+        };
+        if let Err(e) = result {
+            status.error(format!("Delete failed: {e:#}"));
+            return;
+        }
+        if frame.is_none() {
+            self.thumbs.forget_media(key.0);
+        }
+        status.info(format!("Deleted {name}"));
+        let moved =
+            self.open_neighbor(true, ff, ctx, status) || self.open_neighbor(false, ff, ctx, status);
+        self.review.remove(&self.photos, &self.videos, key);
+        if !moved {
+            self.mode = Mode::Manager;
+            self.refresh(status);
+        }
+    }
+
+    /// Open the image after (`forward`) or before the open one on the Review tab, skipping
+    /// those that cannot be opened. Returns `false` if there is none.
+    fn open_neighbor(
+        &mut self,
+        forward: bool,
+        ff: Option<&Ffmpeg>,
+        ctx: &egui::Context,
+        status: &mut Status,
+    ) -> bool {
+        let (open, frame) = match &self.mode {
+            Mode::Photo(l) => (l.item(), None),
+            Mode::Video(l) => (l.item(), l.single_frame()),
+            _ => return false,
+        };
+        // Its crops may have been edited, and it can be opened again from these lists.
+        let list = match open.kind {
+            MediaKind::Photo => &mut self.photos,
+            MediaKind::Video => &mut self.videos,
+        };
+        if let Some(m) = list.iter_mut().find(|m| m.id == open.id) {
+            m.crops = open.crops.clone();
+        }
+        let mut at = (open.id, frame);
+        while let Some((item, frame)) =
+            self.review
+                .neighbor(&self.photos, &self.videos, at, forward)
+        {
+            if let (Mode::Video(l), Some(f)) = (&mut self.mode, frame)
+                && l.item().id == item.id
+            {
+                l.seek(f as usize);
+                return true;
+            }
+            at = (item.id, frame);
+            if self.open_item(item.clone(), frame, ff, ctx, status) {
+                return true;
+            }
+            // It could not be opened: skip it.
+        }
+        false
+    }
+
     /// `frame`: for videos, open only this frame instead of the whole video.
+    /// Returns whether the item was opened.
     fn open_item(
         &mut self,
         item: MediaItem,
@@ -487,24 +764,30 @@ impl ProjectScreen {
         ff: Option<&Ffmpeg>,
         ctx: &egui::Context,
         status: &mut Status,
-    ) {
+    ) -> bool {
         match item.kind {
             MediaKind::Photo => {
-                if let Some(l) = PhotoLabeler::open(vec![item], true, &self.project, ctx, status) {
-                    self.mode = Mode::Photo(Box::new(l));
-                }
+                let Some(l) = PhotoLabeler::open(vec![item], true, &self.project, ctx, status)
+                else {
+                    return false;
+                };
+                self.mode = Mode::Photo(Box::new(l));
             }
             MediaKind::Video => {
                 let Some(ff) = ff else {
                     status.error("ffmpeg/ffprobe not found: videos cannot be opened");
-                    return;
+                    return false;
                 };
                 match VideoLabeler::open(item, frame, &self.project, ff, ctx) {
                     Ok(l) => self.mode = Mode::Video(Box::new(l)),
-                    Err(e) => status.error(format!("Opening video failed: {e:#}")),
+                    Err(e) => {
+                        status.error(format!("Opening video failed: {e:#}"));
+                        return false;
+                    }
                 }
             }
         }
+        true
     }
 
     fn dialogs(&mut self, ctx: &egui::Context, ff: Option<&Ffmpeg>, status: &mut Status) {

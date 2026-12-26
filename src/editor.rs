@@ -1,6 +1,7 @@
 //! Pure bounding-box editing logic. All coordinates are normalized image space [0,1].
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 
@@ -571,6 +572,29 @@ impl CropTrack {
         self.keys.clear();
         self.keys.insert(0, rect);
         self.normalize();
+    }
+
+    /// The intervals of a video of `frames` frames after the `removed` ones (sorted,
+    /// disjoint) are cut out: every remaining frame keeps its crop.
+    pub fn without(&self, removed: &[Range<u32>], frames: u32) -> Self {
+        let mut out = Self::default();
+        let (mut from, mut gone) = (0, 0);
+        let end = std::iter::once(frames..frames);
+        for r in removed.iter().cloned().chain(end) {
+            if from < r.start {
+                let first = from - gone;
+                if self.keys.contains_key(&from) || self.at(from) != out.at(first) {
+                    out.keys.insert(first, self.at(from));
+                }
+                for (k, rect) in self.keys.range(from + 1..r.start) {
+                    out.keys.insert(k - gone, *rect);
+                }
+            }
+            gone += r.end - r.start;
+            from = r.end;
+        }
+        out.normalize();
+        out
     }
 
     /// Drop keys that change nothing: uncropped intervals following uncropped frames.
