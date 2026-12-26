@@ -79,6 +79,42 @@ impl PhotoLabeler {
         None
     }
 
+    pub fn item(&self) -> &MediaItem {
+        &self.queue[self.pos]
+    }
+
+    /// Whether `Del` has a box or crop to act on.
+    pub fn uses_delete_key(&self) -> bool {
+        self.crop.active || self.editor.selected.is_some()
+    }
+
+    /// Save the boxes if they were changed. Returns `false` if that failed.
+    pub fn save_changes(&mut self, project: &Project, status: &mut Status) -> bool {
+        !self.editor.dirty || self.save(project, status)
+    }
+
+    /// Save the boxes and mark the photo as labeled. Returns whether it was saved.
+    fn save(&mut self, project: &Project, status: &mut Status) -> bool {
+        let item = &self.queue[self.pos];
+        if let Err(e) = project.save_frame(item.id, 0, &self.editor.boxes) {
+            status.error(format!("Saving {} failed: {e:#}", item.original_name));
+            return false;
+        }
+        self.editor.dirty = false;
+        let outside = self.crop.rect.map_or(0, |c| {
+            export::boxes_outside(&self.editor.boxes, c, self.img_size[0], self.img_size[1]).len()
+        });
+        if outside > 0 {
+            status.error(format!(
+                "Saved {}, but {outside} box(es) are outside the crop: it will not be exported",
+                item.original_name
+            ));
+        } else {
+            status.info(format!("Saved {}", item.original_name));
+        }
+        true
+    }
+
     /// Returns `Some(next)` to stay in the labeler, `None` to go back to the manager.
     pub fn ui(
         mut self,
@@ -161,28 +197,12 @@ impl PhotoLabeler {
                 Err(e) => status.error(format!("Saving crop failed: {e:#}")),
             }
         }
-        let item = &self.queue[self.pos];
 
         if back {
             return None;
         }
-        if !save {
+        if !save || !self.save(project, status) {
             return Some(self);
-        }
-        if let Err(e) = project.save_frame(item.id, 0, &self.editor.boxes) {
-            status.error(format!("Saving {} failed: {e:#}", item.original_name));
-            return Some(self);
-        }
-        let outside = self.crop.rect.map_or(0, |c| {
-            export::boxes_outside(&self.editor.boxes, c, self.img_size[0], self.img_size[1]).len()
-        });
-        if outside > 0 {
-            status.error(format!(
-                "Saved {}, but {outside} box(es) are outside the crop: it will not be exported",
-                item.original_name
-            ));
-        } else {
-            status.info(format!("Saved {}", item.original_name));
         }
         if self.single {
             return None;

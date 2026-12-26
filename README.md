@@ -9,6 +9,7 @@ A small desktop tool for drawing bounding boxes on photos and video frames and e
 - Photos (`jpg`, `jpeg`, `png`, `bmp`, `webp`) and videos (`mp4`) are imported by copy. Duplicate files are found by content hash and skipped.
 - You can label photos one after another in a queue, or pick any single photo or video frame.
 - Videos play frame-accurately at 0.25×–4×. You can label any paused frame, and copying boxes from the previous labeled frame makes tracking an object quick.
+- You can cut unneeded parts out of an imported video without quality loss.
 - A review tab shows every labeled photo and video frame with its boxes in one grid.
 - Export writes a ready-to-train YOLO dataset (`data.yaml`, `images/`, `labels/`) with a configurable, deterministic train/val split.
 - It ships as one native executable with no runtime and no installer.
@@ -18,7 +19,7 @@ A small desktop tool for drawing bounding boxes on photos and video frames and e
 | Component | Needed for | Notes |
 |---|---|---|
 | Windows x64 (Linux/macOS should also build) | running | Developed and tested on Windows 10/11 |
-| `ffmpeg` and `ffprobe` ≥ 5.1 | video import, playback and export | Must be on `PATH` or next to `simple-labeler.exe`. Photos work without them. |
+| `ffmpeg` and `ffprobe` ≥ 5.1 | video import, playback, cutting and export | Must be on `PATH` or next to `simple-labeler.exe`. Photos work without them. |
 | Rust stable (edition 2024, tested with 1.100) | building from source | On Windows, the MSVC toolchain and Visual Studio Build Tools |
 
 Without ffmpeg, the start screen shows a warning and every video action is disabled.
@@ -103,6 +104,26 @@ Double-click a video to open it.
 
 Boxes can be edited only while the video is paused, with the same controls as for photos. Every box change is saved as soon as it is finished: drawing a box marks the frame (and the video) as labeled without pressing `Ctrl+S`. Deleting the last box of a frame makes it unlabeled again, unless you press `Ctrl+S` to keep it as an empty labeled frame.
 
+#### Cut out parts of a video
+
+Long videos often contain only a few useful parts. Turn on **Cut video** next to the speed selector to remove the rest:
+
+1. Select a part you don't need: drag along the timeline, or go to a frame and use **[ Start here** and **End here ]** to set its ends exactly.
+2. Press **Cut out**. The part turns red on the timeline. Repeat this for as many parts as you like. **Keep this part** unmarks the part at the current frame, and **Keep all** unmarks everything.
+3. **Apply cuts…** removes the marked parts from the video file. Marks that aren't applied are forgotten when you leave the video.
+
+| Input | Action |
+|---|---|
+| Timeline drag | Select a part |
+| `[` / `]` | Start / end the selection at the current frame |
+| `X` | Cut out the selected part |
+
+- The video isn't re-encoded, so the remaining frames keep their exact quality. In return, the video can only continue at a key frame, which in YouTube videos usually comes every few seconds. The piece between that key frame and the end of your selection stays in the video and is shown in light red. A part with no key frame inside can't be cut out.
+- Labels and crops of the remaining frames are kept. Labels in the removed parts are deleted.
+- Applied cuts can't be undone. The file you imported the video from isn't changed, so you can import it again: a cut video no longer counts as a duplicate of its original.
+- The cut video has no sound.
+- While cutting, the disk needs room for a second copy of the video.
+
 ### Crop tool
 
 Some media contain more than you want to train on, for example a video made of two video streams placed side by side, of which only one is useful. The crop tool selects the part of the image that gets exported.
@@ -134,7 +155,9 @@ In a video, a crop applies to an interval of frames, for videos whose picture is
 The **Review** tab shows all labeled photos and every labeled video frame as pictures with their boxes. Cropped-out parts are darkened. Hover over a picture to see its labels.
 
 - Double-click a photo or a frame to open it for labeling. A video frame opens on its own, without playback controls.
-- **Jump to video file** (video frames only) switches to labeling the whole video, starting at that frame.
+- `←` / `→` go to the previous / next picture of the review page without returning to it. Unsaved photo edits are saved when you move on.
+- `Del` with no box selected deletes the open picture from the dataset, after you confirm with **OK** or `Enter` (`Esc` cancels), and goes to the next one. For a video frame, this deletes its boxes and makes it unlabeled; the video stays as it is. A photo is deleted from the project, but the file you imported it from isn't changed. With a box selected, `Del` deletes only that box.
+- **Jump to video file** (video frames only) switches to labeling the whole video, starting at that frame. There, `←` / `→` step through all frames of the video.
 - `Backspace` or **Back** returns to the review page. As in the other tabs, this drops unsaved photo edits; `Ctrl+S` saves and goes back. Box changes in video frames are saved automatically.
 
 Previews of video frames are made in the background the first time they are needed (this requires ffmpeg) and are kept in the project folder.
@@ -191,6 +214,7 @@ src/
   ffmpeg.rs             ffmpeg/ffprobe discovery, frame timestamps, raw frame streams
   video.rs              background frame-serving worker with cache
   previews.rs           background thumbnails of labeled video frames
+  cut.rs                cutting parts out of videos without re-encoding
   export.rs             YOLO export and train/val split
   ui/
     start.rs            new/open project
@@ -235,6 +259,12 @@ ffmpeg runs as a child process (with no console window on Windows) that streams 
 
 During playback, the frame to show is the last one whose timestamp is ≤ elapsed time × speed.
 
+### Cutting videos
+
+`cut.rs` copies the compressed packets of the kept frames unchanged. `ffprobe` lists all packets in storage order, which differs from the display order when the video has B-frames. A removed part can start only where exactly the earlier frames are stored in front of it, and can end only at a key frame that no earlier-shown frame follows. Marked parts are shrunk to such places, never enlarged. ffmpeg then drops the packets by number (`noise` bitstream filter) and closes the gaps in time (`setts`).
+
+Labels are moved by frame number, so the new file is accepted only if its frame count and timestamps are exactly the planned ones. The database is switched to the new file in one transaction, and only then is the old file deleted. If anything fails before that, the project stays as it was.
+
 ### Export
 
 All labeled photos and frames are collected from the database. Each one goes to val if `blake3("p:<hash>")` (or `"v:<hash>:<frame>"` for video frames) maps to a number below the validation fraction, otherwise to train. The fixup rules then make sure train and val are both non-empty. Before that, images whose crop (snapped to whole pixels) doesn't contain all their boxes, with half a pixel tolerance, are set aside and reported. For the others, box coordinates are re-normalized to the crop. Video frames are extracted in ascending order, reusing one ffmpeg stream per video wherever possible. `data.yaml` lists the absolute export path, the class count and the class names (quoted).
@@ -253,3 +283,4 @@ The tests cover:
 - ffprobe timestamps and frame-exact seeking, using a video generated with ffmpeg (these tests are skipped if ffmpeg isn't installed)
 - the train/val split and end-to-end export of photos and video frames
 - previews of labeled video frames
+- cutting videos: every remaining frame, label and crop is compared with the original

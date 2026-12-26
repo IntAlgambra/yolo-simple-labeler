@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 
 use anyhow::Result;
 use eframe::egui::{self, Color32, ColorImage};
@@ -30,6 +31,7 @@ pub struct Player {
     tx: Sender<usize>,
     pub rx: Receiver<PlayerMsg>,
     want_gray: Arc<AtomicBool>,
+    worker: JoinHandle<()>,
 }
 
 /// Forward distance served by reading on instead of re-seeking.
@@ -120,7 +122,7 @@ impl Player {
         let cap = (256 * 1024 * 1024 / frame_len).clamp(4, 120);
         let want_gray = Arc::new(AtomicBool::new(false));
         let worker_gray = want_gray.clone();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let mut worker = Worker {
                 ff,
                 path,
@@ -150,7 +152,13 @@ impl Player {
             tx: req_tx,
             rx: msg_rx,
             want_gray,
+            worker,
         }
+    }
+
+    /// Stop the worker. The video file is closed when the returned thread has finished.
+    pub fn stop(self) -> JoinHandle<()> {
+        self.worker
     }
 
     pub fn request(&self, index: usize) {

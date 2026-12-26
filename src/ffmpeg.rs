@@ -57,14 +57,14 @@ fn find(name: &str) -> Option<PathBuf> {
 #[derive(Deserialize)]
 struct Probe {
     #[serde(default)]
-    packets: Vec<Packet>,
+    packets: Vec<ProbePacket>,
     #[serde(default)]
     streams: Vec<Stream>,
     format: Option<Format>,
 }
 
 #[derive(Deserialize)]
-struct Packet {
+struct ProbePacket {
     pts: Option<i64>,
     #[serde(default)]
     flags: String,
@@ -80,35 +80,71 @@ struct Format {
     start_time: Option<String>,
 }
 
-/// Presentation-order frame times in seconds relative to the file start.
-fn frame_times_from_probe(json: &[u8]) -> Result<Vec<f64>> {
+/// One compressed frame.
+pub struct Packet {
+    pub pts: i64,
+    pub key: bool,
+    /// Only needed for decoding, not shown.
+    pub discard: bool,
+}
+
+/// The compressed frames of a video in storage order.
+pub struct Packets {
+    pub list: Vec<Packet>,
+    /// Unit of `pts` in seconds, as a fraction.
+    pub time_base: (i64, i64),
+    /// Start time of the file in seconds.
+    pub start: f64,
+}
+
+impl Packets {
+    /// Presentation-order frame times in seconds relative to the file start.
+    fn frame_times(&self) -> Result<Vec<f64>> {
+        let (num, den) = self.time_base;
+        let mut times: Vec<f64> = self
+            .list
+            .iter()
+            .filter(|p| !p.discard)
+            .map(|p| p.pts as f64 * num as f64 / den as f64 - self.start)
+            .collect();
+        if times.is_empty() {
+            bail!("No video frames found");
+        }
+        times.sort_by(f64::total_cmp);
+        Ok(times)
+    }
+}
+
+fn packets_from_probe(json: &[u8]) -> Result<Packets> {
     let probe: Probe = serde_json::from_slice(json).context("Parsing ffprobe output")?;
     let tb = &probe
         .streams
         .first()
         .ok_or_else(|| anyhow!("No video stream found"))?
         .time_base;
-    let (num, den) = tb
+    let time_base = tb
         .split_once('/')
-        .and_then(|(n, d)| Some((n.parse::<f64>().ok()?, d.parse::<f64>().ok()?)))
+        .and_then(|(n, d)| Some((n.parse().ok()?, d.parse().ok()?)))
         .ok_or_else(|| anyhow!("Bad time base {tb}"))?;
     let start = probe
         .format
         .and_then(|f| f.start_time)
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(0.0);
-    let mut times: Vec<f64> = probe
+    let list = probe
         .packets
         .iter()
-        .filter(|p| !p.flags.contains('D'))
-        .filter_map(|p| p.pts)
-        .map(|pts| pts as f64 * num / den - start)
+        .map(|p| Packet {
+            pts: p.pts.unwrap_or(0),
+            key: p.flags.contains('K'),
+            discard: p.pts.is_none() || p.flags.contains('D'),
+        })
         .collect();
-    if times.is_empty() {
-        bail!("No video frames found");
-    }
-    times.sort_by(f64::total_cmp);
-    Ok(times)
+    Ok(Packets {
+        list,
+        time_base,
+        start,
+    })
 }
 
 impl Ffmpeg {
@@ -120,7 +156,12 @@ impl Ffmpeg {
         })
     }
 
+    /// Presentation-order frame times in seconds relative to the file start.
     pub fn probe_frames(&self, path: &Path) -> Result<Vec<f64>> {
+        self.probe_packets(path)?.frame_times()
+    }
+
+    pub fn probe_packets(&self, path: &Path) -> Result<Packets> {
         let mut c = command(&self.ffprobe);
         c.args([
             "-v",
@@ -133,7 +174,19 @@ impl Ffmpeg {
             "json",
         ])
         .arg(path);
-        frame_times_from_probe(&run(c)?)
+        packets_from_probe(&run(c)?)
+    }
+
+    /// Copy the video stream without re-encoding, passing its packets through the
+    /// bitstream filters `filter`. Sound is left out.
+    pub fn copy_video(&self, src: &Path, dest: &Path, filter: &str) -> Result<()> {
+        let mut c = command(&self.ffmpeg);
+        c.args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(src)
+            .args(["-map", "0:v:0", "-c", "copy", "-bsf:v", filter])
+            .arg(dest);
+        run(c)?;
+        Ok(())
     }
 
     pub fn first_frame(&self, path: &Path) -> Result<DynamicImage> {
@@ -306,6 +359,20 @@ pub(crate) mod tests {
         out
     }
 
+    /// `src` from frame 6 on, copied without re-encoding and with a sound track added.
+    /// The file still has frames 0-5, hidden by an edit list.
+    pub fn trimmed_fixture(ff: &Ffmpeg, src: &Path, dir: &Path) -> PathBuf {
+        let out = dir.join("trimmed.mp4");
+        let mut c = command(&ff.ffmpeg);
+        c.args(["-v", "error", "-nostdin", "-ss", "0.55", "-i"])
+            .arg(src)
+            .args(["-f", "lavfi", "-i", "sine=d=2.4"])
+            .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac"])
+            .arg(&out);
+        run(c).unwrap();
+        out
+    }
+
     fn mean_r(rgba: &[u8]) -> f64 {
         let px = rgba.as_chunks::<4>().0;
         px.iter().map(|p| p[0] as f64).sum::<f64>() / px.len() as f64
@@ -324,10 +391,11 @@ pub(crate) mod tests {
         let json = br#"{"packets":[{"pts":2048,"flags":"___"},{"pts":0,"flags":"K__"},
             {"pts":1024,"flags":"_D_"},{"flags":"___"}],
             "streams":[{"time_base":"1/1024"}],"format":{"start_time":"0.500000"}}"#;
-        assert_eq!(frame_times_from_probe(json).unwrap(), vec![-0.5, 1.5]);
+        let times = |json| packets_from_probe(json).and_then(|p| p.frame_times());
+        assert_eq!(times(json).unwrap(), vec![-0.5, 1.5]);
         let empty = br#"{"packets":[],"streams":[{"time_base":"1/10"}]}"#;
         assert_eq!(
-            frame_times_from_probe(empty).unwrap_err().to_string(),
+            times(empty).unwrap_err().to_string(),
             "No video frames found"
         );
     }
